@@ -35,3 +35,6 @@ next-env.d.ts
 # seeded mock data — regenerate with `npm run seed`
 /public/visits.json
 /public/monitoring-events.json
+
+##
+dev_notes.md
