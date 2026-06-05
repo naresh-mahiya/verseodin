@@ -37,15 +37,17 @@ Users can Accept or Dismiss cards. Status persists to `localStorage` under the k
 
 ## Derivation rules
 
-`reddit_competitor_mention` events become `reddit`-type actions; severity = high if `upvotes + comment_count ≥ 50`, medium if `≥ 15`, else low.
+All four event types use aggregation before producing Actions — the same event stream always produces the same Action IDs (stable djb2 hash over sorted source event IDs).
 
-`article_published_with_competitors` events become `outreach` actions; high if `estimated_monthly_traffic ≥ 50,000`, medium if `≥ 10,000`, else low.
+**`reddit_competitor_mention` → `reddit` action** (aggregated by `thread_url`): multiple detections of the same thread are merged. Severity = high if cumulative `upvotes + comment_count ≥ 100`, medium if `≥ 30`, else low. The representative event (highest engagement) supplies the title.
 
-`citation_missed` events are clustered by normalized prompt text (lowercase, trimmed, first 60 chars); severity = high if cluster has `≥ 3` events, medium if `2`, low if `1`; clustered events produce a single Action with all `source_event_ids` listed.
+**`article_published_with_competitors` → `outreach` action** (aggregated by `article_url`): repeated scans of the same article merge into one pitch-the-author action. Severity uses the max `estimated_monthly_traffic` in the group: high ≥ 50,000, medium ≥ 10,000, else low.
 
-`competitor_cited_instead` events become `content` actions; high if competitor is at `position 1`, medium if `position ≤ 3`, else low.
+**`citation_missed` → `content` action** (aggregated by normalized prompt, first 60 chars): multiple missed citations on the same query cluster into one "publish a gap article" action. Severity = high if cluster ≥ 3 events, medium if 2, low if 1.
 
-Action IDs are produced by a deterministic djb2 hash over sorted source event IDs — the same input always produces the same Action ID, enabling stable `localStorage` merges across re-derivations.
+**`competitor_cited_instead` → `content` action** (aggregated by `competitor_brand`): all citations of the same competitor roll up into one "close the citation gap" action. Severity uses the best (lowest) position: high = position 1, medium ≤ 3, else low.
+
+The final list is sorted by severity then recency and capped at 28 items — keeping the queue scannable and focused on the highest-impact actions.
 
 ---
 
@@ -54,6 +56,7 @@ Action IDs are produced by a deterministic djb2 hash over sorted source event ID
 - **Date-range filter (7d / 30d / 90d) in Feature 1** — cut to stay within time budget. The page always shows the full 90-day window. The `DailyBotMatrix` structure would make this straightforward to add: slice `sortedDates` and `toChartData` would reflect the filtered set in O(numDays × numBots).
 - **Undo button in Feature 2** — skipped as an optional item. The dismiss flow is intentionally simple; undo would require a history stack or a soft-delete UI pattern.
 - **Source URL linking on ActionCards** — the `source_url` field is stored in `Action` but not linked in the card UI. Adding it is a one-line change.
+- **Action queue capped at 28** — the raw seed produces 94 aggregated actions (53 unique Reddit threads, 19 articles, 15 citation clusters, 7 competitor groups). Surfacing all 94 defeats the "10-minute triage" product goal, so the queue is capped at the top 28 by severity then recency.
 
 ---
 

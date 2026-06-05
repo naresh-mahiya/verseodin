@@ -14,7 +14,7 @@ export function EmptyState({ tab, isFiltered, onClearFilters }: EmptyStateProps)
   if (isFiltered) {
     return (
       <div className="py-12 text-center">
-        <p className="text-gray-500">No actions match these filters.</p>
+        <p className="text-gray-500">No actions match these filters</p>
         <button
           type="button"
           onClick={onClearFilters}

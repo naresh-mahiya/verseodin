@@ -5,22 +5,24 @@ import type {
   RedditCompetitorMentionEvent,
   ArticlePublishedWithCompetitorsEvent,
   Action,
-  ActionType,
   Severity,
 } from "@/lib/types";
 
 // ─── Severity thresholds ───────────────────────────────────────────────────────
-const REDDIT_HIGH_THRESHOLD = 50;
-const REDDIT_MED_THRESHOLD = 15;
+const REDDIT_HIGH_THRESHOLD = 100;  // cumulative upvotes + comments across group ≥ 100 → high
+const REDDIT_MED_THRESHOLD = 30;    // ≥ 30 → medium, else low
 
-const ARTICLE_HIGH_TRAFFIC = 50000;
-const ARTICLE_MED_TRAFFIC = 10000;
+const ARTICLE_HIGH_TRAFFIC = 50000; // max estimated_monthly_traffic in group ≥ 50k → high
+const ARTICLE_MED_TRAFFIC = 10000;  // ≥ 10k → medium, else low
 
-const CITATION_HIGH_CLUSTER = 3;
-const CITATION_MED_CLUSTER = 2;
+const CITATION_HIGH_CLUSTER = 3;    // ≥ 3 events with same/similar prompt → high
+const CITATION_MED_CLUSTER = 2;     // 2 → medium, 1 → low
 
-const COMPETITOR_HIGH_POSITION = 1;
-const COMPETITOR_MED_POSITION = 3;
+const COMPETITOR_HIGH_POSITION = 1; // best (lowest) position in group ≤ 1 → high
+const COMPETITOR_MED_POSITION = 3;  // ≤ 3 → medium, else low
+
+// Maximum actions to surface — keeps the queue scannable
+const ACTION_CAP = 28;
 
 // ─── Stable deterministic ID (djb2 hash — no Math.random()) ───────────────────
 function stableId(prefix: string, sourceIds: string[]): string {
@@ -32,90 +34,185 @@ function stableId(prefix: string, sourceIds: string[]): string {
   return `${prefix}_${(hash >>> 0).toString(36)}`;
 }
 
-// ─── Per-event-type handler rules ─────────────────────────────────────────────
+// ─── Aggregation helpers ───────────────────────────────────────────────────────
 
-type RedditHandler = {
-  eventType: "reddit_competitor_mention";
-  actionType: ActionType;
-  severityFn: (e: RedditCompetitorMentionEvent) => Severity;
-  titleFn: (e: RedditCompetitorMentionEvent) => string;
-  descriptionFn: (e: RedditCompetitorMentionEvent) => string;
-};
+function groupBy<T>(items: T[], keyFn: (item: T) => string): Map<string, T[]> {
+  const map = new Map<string, T[]>();
+  for (const item of items) {
+    const key = keyFn(item);
+    if (!map.has(key)) map.set(key, []);
+    map.get(key)!.push(item);
+  }
+  return map;
+}
 
-type ArticleHandler = {
-  eventType: "article_published_with_competitors";
-  actionType: ActionType;
-  severityFn: (e: ArticlePublishedWithCompetitorsEvent) => Severity;
-  titleFn: (e: ArticlePublishedWithCompetitorsEvent) => string;
-  descriptionFn: (e: ArticlePublishedWithCompetitorsEvent) => string;
-};
+// ─── Per-type derivation ───────────────────────────────────────────────────────
 
-type CitationHandler = {
-  eventType: "citation_missed";
-  actionType: ActionType;
-  shouldAggregate: true;
-  groupKeyFn: (e: CitationMissedEvent) => string;
-};
+function deriveRedditActions(events: RedditCompetitorMentionEvent[]): Action[] {
+  // Aggregate by thread_url: the same thread might be detected multiple times.
+  // Group into unique threads; use cumulative engagement for severity.
+  const groups = groupBy(events, (e) => e.thread_url);
+  const actions: Action[] = [];
 
-type CompetitorHandler = {
-  eventType: "competitor_cited_instead";
-  actionType: ActionType;
-  severityFn: (e: CompetitorCitedInsteadEvent) => Severity;
-  titleFn: (e: CompetitorCitedInsteadEvent) => string;
-  descriptionFn: (e: CompetitorCitedInsteadEvent) => string;
-};
+  for (const threadEvents of groups.values()) {
+    const sourceIds = threadEvents.map((e) => e.id);
+    const id = stableId("reddit_competitor_mention", sourceIds);
 
-const REDDIT_RULE: RedditHandler = {
-  eventType: "reddit_competitor_mention",
-  actionType: "reddit",
-  severityFn: (e) => {
-    const score = e.upvotes + e.comment_count;
-    if (score >= REDDIT_HIGH_THRESHOLD) return "high";
-    if (score >= REDDIT_MED_THRESHOLD) return "medium";
-    return "low";
-  },
-  titleFn: (e) => `Engage with "${e.thread_title}"`,
-  descriptionFn: (e) =>
-    `A Reddit thread mentioning competitors has ${e.upvotes} upvotes and ${e.comment_count} comments on ${e.subreddit}. Engaging here can increase your brand's visibility in AI-sourced answers.`,
-};
+    const totalScore = threadEvents.reduce(
+      (s, e) => s + e.upvotes + e.comment_count,
+      0,
+    );
+    const severity: Severity =
+      totalScore >= REDDIT_HIGH_THRESHOLD
+        ? "high"
+        : totalScore >= REDDIT_MED_THRESHOLD
+          ? "medium"
+          : "low";
 
-const ARTICLE_RULE: ArticleHandler = {
-  eventType: "article_published_with_competitors",
-  actionType: "outreach",
-  severityFn: (e) => {
-    if (e.estimated_monthly_traffic >= ARTICLE_HIGH_TRAFFIC) return "high";
-    if (e.estimated_monthly_traffic >= ARTICLE_MED_TRAFFIC) return "medium";
-    return "low";
-  },
-  titleFn: (e) => `Pitch "${e.article_title}" author for inclusion`,
-  descriptionFn: (e) =>
-    `A new article in ${e.publication} mentions competitors but not you. With ~${e.estimated_monthly_traffic.toLocaleString()} monthly visitors, outreach here could drive meaningful AI citation coverage.`,
-};
+    // Use the event with highest upvotes as the representative
+    const rep = threadEvents.reduce((best, e) =>
+      e.upvotes + e.comment_count > best.upvotes + best.comment_count ? e : best,
+    );
 
-const CITATION_RULE: CitationHandler = {
-  eventType: "citation_missed",
-  actionType: "content",
-  shouldAggregate: true,
-  groupKeyFn: (e) => e.prompt.toLowerCase().trim().slice(0, 60),
-};
+    actions.push({
+      id,
+      type: "reddit",
+      severity,
+      title: `Engage with "${rep.thread_title}"`,
+      description:
+        `A Reddit thread in ${rep.subreddit} mentioning competitors has ${rep.upvotes} upvotes and ${rep.comment_count} comments. Engaging here can increase your brand's visibility in AI-sourced answers.`,
+      source_event_ids: sourceIds,
+      created_at: rep.created_at,
+      status: "active",
+    });
+  }
 
-const COMPETITOR_RULE: CompetitorHandler = {
-  eventType: "competitor_cited_instead",
-  actionType: "content",
-  severityFn: (e) => {
-    if (e.position <= COMPETITOR_HIGH_POSITION) return "high";
-    if (e.position <= COMPETITOR_MED_POSITION) return "medium";
-    return "low";
-  },
-  titleFn: (e) => `Outrank ${e.competitor_brand} for "${e.source_title}"`,
-  descriptionFn: (e) =>
-    `${e.competitor_brand} is being cited at position ${e.position} instead of you${e.source_type !== "youtube" ? ` in "${e.source_title}"` : ""}. Strengthening your content on this topic can shift the citation to your brand.`,
-};
+  return actions;
+}
+
+function deriveArticleActions(events: ArticlePublishedWithCompetitorsEvent[]): Action[] {
+  // Aggregate by article_url: the same article might be detected multiple times
+  // as more competitor mentions are found. Take highest traffic for severity.
+  const groups = groupBy(events, (e) => e.article_url);
+  const actions: Action[] = [];
+
+  for (const articleEvents of groups.values()) {
+    const sourceIds = articleEvents.map((e) => e.id);
+    const id = stableId("article_published_with_competitors", sourceIds);
+
+    const maxTraffic = Math.max(...articleEvents.map((e) => e.estimated_monthly_traffic));
+    const severity: Severity =
+      maxTraffic >= ARTICLE_HIGH_TRAFFIC
+        ? "high"
+        : maxTraffic >= ARTICLE_MED_TRAFFIC
+          ? "medium"
+          : "low";
+
+    const rep = articleEvents.reduce((best, e) =>
+      e.estimated_monthly_traffic > best.estimated_monthly_traffic ? e : best,
+    );
+
+    actions.push({
+      id,
+      type: "outreach",
+      severity,
+      title: `Pitch "${rep.article_title}" author for inclusion`,
+      description:
+        `A new article in ${rep.publication} mentions competitors but not you. With ~${maxTraffic.toLocaleString()} monthly visitors, outreach here could drive meaningful AI citation coverage.`,
+      source_event_ids: sourceIds,
+      created_at: rep.created_at,
+      status: "active",
+    });
+  }
+
+  return actions;
+}
+
+function deriveCitationActions(events: CitationMissedEvent[]): Action[] {
+  // Aggregate by normalized prompt: multiple citation_missed events on similar
+  // prompts roll up into one "publish a gap article" action. Cluster size
+  // drives severity (more gaps = higher priority to fill).
+  const groups = groupBy(events, (e) => e.prompt.toLowerCase().trim().slice(0, 60));
+  const actions: Action[] = [];
+
+  for (const clusterEvents of groups.values()) {
+    const sourceIds = clusterEvents.map((e) => e.id);
+    const id = stableId("citation_missed", sourceIds);
+    const count = clusterEvents.length;
+
+    const severity: Severity =
+      count >= CITATION_HIGH_CLUSTER ? "high" : count >= CITATION_MED_CLUSTER ? "medium" : "low";
+
+    const rep = clusterEvents[0];
+
+    actions.push({
+      id,
+      type: "content",
+      severity,
+      title:
+        count > 1
+          ? `Publish content for ${count} unanswered prompts similar to "${rep.prompt}"`
+          : `Publish content answering "${rep.prompt}"`,
+      description:
+        count > 1
+          ? `${count} monitoring events show AI systems answering similar prompts without citing you. A single well-optimized page could address all of them.`
+          : `AI systems are answering this prompt without citing your content. Publishing a targeted page could capture this gap.`,
+      source_event_ids: sourceIds,
+      created_at: rep.created_at,
+      status: "active",
+    });
+  }
+
+  return actions;
+}
+
+function deriveCompetitorActions(events: CompetitorCitedInsteadEvent[]): Action[] {
+  // Aggregate by competitor_brand: multiple citations of the same competitor
+  // across different sources → one "close the citation gap" action.
+  // Severity based on the most prominent citation (lowest position number).
+  const groups = groupBy(events, (e) => e.competitor_brand);
+  const actions: Action[] = [];
+
+  for (const competitorEvents of groups.values()) {
+    const sourceIds = competitorEvents.map((e) => e.id);
+    const id = stableId("competitor_cited_instead", sourceIds);
+
+    const bestPosition = Math.min(...competitorEvents.map((e) => e.position));
+    const severity: Severity =
+      bestPosition <= COMPETITOR_HIGH_POSITION
+        ? "high"
+        : bestPosition <= COMPETITOR_MED_POSITION
+          ? "medium"
+          : "low";
+
+    const rep = competitorEvents.reduce((best, e) =>
+      e.position < best.position ? e : best,
+    );
+    const count = competitorEvents.length;
+
+    actions.push({
+      id,
+      type: "content",
+      severity,
+      title:
+        count > 1
+          ? `Close the citation gap with ${rep.competitor_brand} (${count} citations)`
+          : `Outrank ${rep.competitor_brand} for "${rep.source_title}"`,
+      description:
+        count > 1
+          ? `${rep.competitor_brand} is being cited instead of you in ${count} sources (best position: ${bestPosition}). Strengthening your content on these topics can shift citations to your brand.`
+          : `${rep.competitor_brand} is being cited at position ${rep.position} instead of you. Strengthening your content on this topic can shift the citation to your brand.`,
+      source_event_ids: sourceIds,
+      created_at: rep.created_at,
+      status: "active",
+    });
+  }
+
+  return actions;
+}
 
 // ─── Main derivation function ──────────────────────────────────────────────────
 export function deriveActions(events: MonitoringEvent[]): Action[] {
-  const actions: Action[] = [];
-
   const redditEvents: RedditCompetitorMentionEvent[] = [];
   const articleEvents: ArticlePublishedWithCompetitorsEvent[] = [];
   const citationEvents: CitationMissedEvent[] = [];
@@ -138,83 +235,14 @@ export function deriveActions(events: MonitoringEvent[]): Action[] {
     }
   }
 
-  // Reddit events — one Action per event
-  for (const event of redditEvents) {
-    actions.push({
-      id: stableId(REDDIT_RULE.eventType, [event.id]),
-      type: REDDIT_RULE.actionType,
-      severity: REDDIT_RULE.severityFn(event),
-      title: REDDIT_RULE.titleFn(event),
-      description: REDDIT_RULE.descriptionFn(event),
-      source_event_ids: [event.id],
-      created_at: event.created_at,
-      status: "active",
-    });
-  }
+  const actions: Action[] = [
+    ...deriveRedditActions(redditEvents),
+    ...deriveArticleActions(articleEvents),
+    ...deriveCitationActions(citationEvents),
+    ...deriveCompetitorActions(competitorEvents),
+  ];
 
-  // Article events — one Action per event
-  for (const event of articleEvents) {
-    actions.push({
-      id: stableId(ARTICLE_RULE.eventType, [event.id]),
-      type: ARTICLE_RULE.actionType,
-      severity: ARTICLE_RULE.severityFn(event),
-      title: ARTICLE_RULE.titleFn(event),
-      description: ARTICLE_RULE.descriptionFn(event),
-      source_event_ids: [event.id],
-      created_at: event.created_at,
-      status: "active",
-    });
-  }
-
-  // Citation missed — aggregate by normalized prompt
-  const citationClusters = new Map<string, CitationMissedEvent[]>();
-  for (const event of citationEvents) {
-    const key = CITATION_RULE.groupKeyFn(event);
-    if (!citationClusters.has(key)) citationClusters.set(key, []);
-    citationClusters.get(key)!.push(event);
-  }
-
-  for (const clusterEvents of citationClusters.values()) {
-    const sourceIds = clusterEvents.map((e) => e.id);
-    const id = stableId(CITATION_RULE.eventType, sourceIds);
-    const count = clusterEvents.length;
-    const severity: Severity =
-      count >= CITATION_HIGH_CLUSTER ? "high" : count >= CITATION_MED_CLUSTER ? "medium" : "low";
-    const representative = clusterEvents[0];
-
-    actions.push({
-      id,
-      type: CITATION_RULE.actionType,
-      severity,
-      title:
-        count > 1
-          ? `Publish content for ${count} unanswered prompts similar to "${representative.prompt}"`
-          : `Publish content answering "${representative.prompt}"`,
-      description:
-        count > 1
-          ? `${count} monitoring events show AI systems answering similar prompts without citing you. A single well-optimized page could address all of them.`
-          : `AI systems are answering this prompt without citing your content. Publishing a targeted page could capture this gap.`,
-      source_event_ids: sourceIds,
-      created_at: representative.created_at,
-      status: "active",
-    });
-  }
-
-  // Competitor cited instead — one Action per event
-  for (const event of competitorEvents) {
-    actions.push({
-      id: stableId(COMPETITOR_RULE.eventType, [event.id]),
-      type: COMPETITOR_RULE.actionType,
-      severity: COMPETITOR_RULE.severityFn(event),
-      title: COMPETITOR_RULE.titleFn(event),
-      description: COMPETITOR_RULE.descriptionFn(event),
-      source_event_ids: [event.id],
-      created_at: event.created_at,
-      status: "active",
-    });
-  }
-
-  // Sort: high → medium → low, then created_at desc within same severity
+  // Sort: high → medium → low, then most recent first within same severity
   const severityOrder: Record<Severity, number> = { high: 0, medium: 1, low: 2 };
   actions.sort((a, b) => {
     const sOrd = severityOrder[a.severity] - severityOrder[b.severity];
@@ -222,5 +250,6 @@ export function deriveActions(events: MonitoringEvent[]): Action[] {
     return b.created_at.localeCompare(a.created_at);
   });
 
-  return actions;
+  // Cap to keep the queue actionable and scannable
+  return actions.slice(0, ACTION_CAP);
 }
